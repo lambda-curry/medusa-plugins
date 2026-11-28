@@ -2,6 +2,7 @@
   "name": "@lambdacurry/medusa-plugin-webhooks",
   "description": "Medusa Markethaus Webhooks",
   "version": "2.0.0-deprecated",
+  "license": "MIT",
   "files": [
     "dist"
   ],

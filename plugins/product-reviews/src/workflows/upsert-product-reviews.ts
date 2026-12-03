@@ -37,7 +37,22 @@ export const upsertProductReviewsWorkflow = createWorkflow(
       },
     }) as { data: OrderWorkflowDTO[] };
 
-    const inputs = transform({ orders, reviews: input.reviews }, (values) => {
+    // The review <-> line item link is read-only and defined on the review, so line items don't expose
+    // `product_review`: look up the existing reviews by their line item instead
+    const lineItemIds = transform({ input }, ({ input }) => input.reviews.map((review) => review.order_line_item_id));
+
+    const { data: existingReviews } = useQueryGraphStep({
+      entity: "product_review",
+      fields: ["id", "order_line_item_id"],
+      filters: {
+        order_line_item_id: lineItemIds,
+      },
+    }).config({ name: "get-existing-product-reviews" }) as { data: Pick<ProductReview, "id" | "order_line_item_id">[] };
+
+    const inputs = transform({ orders, existingReviews, reviews: input.reviews }, (values) => {
+      const existingByLineItem = new Map(
+        values.existingReviews.map((review) => [review.order_line_item_id, review])
+      );
       const ordersMap = new Map(
         values.orders.map((order) => [order.id, order])
       );
@@ -59,9 +74,8 @@ export const upsertProductReviewsWorkflow = createWorkflow(
 
         return {
           review,
-          lineItem: lineItem as OrderLineItemDTO & {
-            product_review: ProductReview;
-          },
+          lineItem: lineItem as OrderLineItemDTO,
+          existing: existingByLineItem.get(review.order_line_item_id),
           order,
         };
       });
@@ -75,7 +89,7 @@ export const upsertProductReviewsWorkflow = createWorkflow(
       };
 
       const create = matchedReviews
-        .filter((review) => !review.lineItem.product_review)
+        .filter((review) => !review.existing)
         .map(({ review, lineItem, order }) => {
           return {
             email: order.email,
@@ -90,10 +104,10 @@ export const upsertProductReviewsWorkflow = createWorkflow(
         });
 
       const update = matchedReviews
-        .filter((review) => review.lineItem.product_review?.id)
-        .map(({ review, lineItem }) => {
+        .filter((review) => review.existing)
+        .map(({ review, existing }) => {
           return {
-            id: lineItem.product_review.id,
+            id: existing!.id,
             rating: review.rating,
             content: review.content,
             images: review.images,

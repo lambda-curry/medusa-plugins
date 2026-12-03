@@ -20,6 +20,8 @@ export type UpsertProductReviewsWorkflowInput = {
     content: string;
     images: { url: string }[];
   }[];
+  /** The signed-in customer, if any: only the customer who placed an order can edit its reviews. */
+  customer_id?: string;
 };
 
 export const upsertProductReviewsWorkflow = createWorkflow(
@@ -49,7 +51,7 @@ export const upsertProductReviewsWorkflow = createWorkflow(
       },
     }).config({ name: "get-existing-product-reviews" }) as { data: Pick<ProductReview, "id" | "order_line_item_id">[] };
 
-    const inputs = transform({ orders, existingReviews, reviews: input.reviews }, (values) => {
+    const inputs = transform({ orders, existingReviews, reviews: input.reviews, customerId: input.customer_id }, (values) => {
       const existingByLineItem = new Map(
         values.existingReviews.map((review) => [review.order_line_item_id, review])
       );
@@ -72,10 +74,19 @@ export const upsertProductReviewsWorkflow = createWorkflow(
           );
         }
 
+        const existing = existingByLineItem.get(review.order_line_item_id);
+
+        if (existing && (!values.customerId || order.customer_id !== values.customerId)) {
+          throw new MedusaError(
+            MedusaError.Types.NOT_ALLOWED,
+            `Only the customer who placed order ${review.order_id} can edit its review`
+          );
+        }
+
         return {
           review,
           lineItem: lineItem as OrderLineItemDTO,
-          existing: existingByLineItem.get(review.order_line_item_id),
+          existing,
           order,
         };
       });

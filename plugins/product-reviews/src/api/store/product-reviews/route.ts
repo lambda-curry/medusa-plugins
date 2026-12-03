@@ -21,7 +21,9 @@ export const POST = async (req: AuthenticatedMedusaRequest<UpsertProductReviewsS
   const query = req.scope.resolve(ContainerRegistrationKeys.QUERY);
   const { reviews } = req.validatedBody;
 
-  const { result } = await upsertProductReviewsWorkflow(req.scope).run({ input: { reviews } });
+  const customer_id = req.auth_context?.actor_type === 'customer' ? req.auth_context.actor_id : undefined;
+
+  const { result } = await upsertProductReviewsWorkflow(req.scope).run({ input: { reviews, customer_id } });
 
   const createdReviewIds = result.creates.map((review) => review.id);
   const updatedReviewIds = result.updates.map((review) => review.id);

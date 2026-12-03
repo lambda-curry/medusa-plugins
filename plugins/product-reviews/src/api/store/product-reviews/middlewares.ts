@@ -1,6 +1,6 @@
-import { type MiddlewareRoute, validateAndTransformBody, validateAndTransformQuery } from '@medusajs/framework';
+import { authenticate, type MiddlewareRoute, validateAndTransformBody, validateAndTransformQuery } from '@medusajs/framework';
 import { createFindParams, createOperatorMap } from '@medusajs/medusa/api/utils/validators';
-import { z } from 'zod';
+import { z } from '@medusajs/framework/zod';
 import { ProductReview } from '../../../modules/product-review/types/common';
 import { QueryConfig } from '@medusajs/types';
 
@@ -78,6 +78,10 @@ export const storeProductReviewRoutesMiddlewares: MiddlewareRoute[] = [
   {
     matcher: '/store/product-reviews',
     method: 'POST',
-    middlewares: [validateAndTransformBody(upsertProductReviewsSchema)],
+    // Optional: guests can still review, but only the signed-in customer who placed the order can edit a review
+    middlewares: [
+      authenticate('customer', ['session', 'bearer'], { allowUnauthenticated: true }),
+      validateAndTransformBody(upsertProductReviewsSchema),
+    ],
   },
 ];

@@ -2,6 +2,7 @@
   "name": "@lambdacurry/medusa-plugin-event-bus-dashboard",
   "description": "A Medusa plugin that sets up Bull Board UI based on event-bus-redis settings",
   "version": "0.2.2",
+  "license": "MIT",
   "files": [
     "dist"
   ],

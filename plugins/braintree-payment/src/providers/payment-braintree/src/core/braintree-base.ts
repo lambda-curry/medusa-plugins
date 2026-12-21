@@ -1250,12 +1250,22 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
    * @param refundAmount - Amount used for refund calls (ignored for void)
    * @throws {MedusaError} Via {@link requireGatewayTransaction} / {@link rethrowGatewayError}
    */
-  private async executeRefundAction(action: RefundAction, refundAmount: number): Promise<Transaction> {
+  private async executeRefundAction(
+    action: RefundAction,
+    refundAmount: number,
+    apiRequestKey?: string,
+  ): Promise<Transaction> {
     const { transaction, kind } = action;
 
     try {
       if (kind === 'voided') {
-        const response = await this.gateway.transaction.void(transaction.id);
+        // The SDK supports request options since 3.37; @types/braintree still exposes the old signature.
+        const voidWithKey = this.gateway.transaction.void as (
+          id: string, options: { apiRequestKey: string },
+        ) => ReturnType<typeof this.gateway.transaction.void>;
+        const response = apiRequestKey
+          ? await voidWithKey.call(this.gateway.transaction, transaction.id, { apiRequestKey })
+          : await this.gateway.transaction.void(transaction.id);
         this.logDebug('refundPayment void response', { response });
         return await this.requireGatewayTransaction(
           response,
@@ -1270,7 +1280,12 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
         `Refunding transaction: ${transaction.id} with amount: ${refundAmountDecimal} (created from ${refundAmount})`,
       );
 
-      const response = await this.gateway.transaction.refund(transaction.id, refundAmountDecimal);
+      const refundWithKey = this.gateway.transaction.refund as unknown as (
+        id: string, options: { amount: string; apiRequestKey: string },
+      ) => ReturnType<typeof this.gateway.transaction.refund>;
+      const response = apiRequestKey
+        ? await refundWithKey.call(this.gateway.transaction, transaction.id, { amount: refundAmountDecimal, apiRequestKey })
+        : await this.gateway.transaction.refund(transaction.id, refundAmountDecimal);
       this.logDebug('refundPayment refund response', { response });
       return await this.requireGatewayTransaction(
         response,
@@ -1294,8 +1309,13 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
    */
   async refundPayment(input: RefundPaymentInput): Promise<RefundPaymentOutput> {
     const { transaction, refundAmount } = await this.loadRefundContext(input);
+    // A lost void response is already a complete reversal of a full-sale refund.
+    // Never treat a voided sale as proof that a partial refund succeeded.
+    if (input.context?.idempotency_key && transaction.status === 'voided' && isFullSaleRefund(refundAmount, transaction.amount)) {
+      return this.buildRefundPaymentOutput(input, transaction, { type: 'voided', transaction });
+    }
     const action = await this.resolveRefundAction(transaction, refundAmount);
-    const resultTransaction = await this.executeRefundAction(action, refundAmount);
+    const resultTransaction = await this.executeRefundAction(action, refundAmount, input.context?.idempotency_key);
 
     return this.buildRefundPaymentOutput(input, action.transaction, {
       type: action.kind,

@@ -202,6 +202,41 @@ describe('BraintreeProviderService core behaviors', () => {
     expect(data?.transaction?.id).toBe('t1');
   });
 
+  it('retries a lost refund response with the same gateway request key', async () => {
+    const { service, gateway } = buildService();
+    gateway.transaction.find.mockResolvedValue({ id: 'sale', status: 'settled', amount: '10.00' });
+    gateway.transaction.refund.mockRejectedValueOnce(new Error('Connection lost')).mockResolvedValueOnce({
+      success: true, transaction: { id: 'refund-1', amount: '10.00' },
+    });
+    const input = { ...settledRefundInput(10, 'sale'), context: { idempotency_key: 'refund-request-1' } };
+    await expect(service.refundPayment(input)).rejects.toThrow();
+    await service.refundPayment(input);
+    expect(gateway.transaction.refund).toHaveBeenNthCalledWith(1, 'sale', { amount: '10.00', apiRequestKey: 'refund-request-1' });
+    expect(gateway.transaction.refund).toHaveBeenNthCalledWith(2, 'sale', { amount: '10.00', apiRequestKey: 'refund-request-1' });
+  });
+
+  it('uses the gateway request key for voids and reconciles a full void after a lost response', async () => {
+    const { service, gateway } = buildService();
+    gateway.transaction.find.mockResolvedValueOnce({ id: 'sale', status: 'submitted_for_settlement', amount: '10.00' })
+      .mockResolvedValueOnce({ id: 'sale', status: 'voided', amount: '10.00' });
+    gateway.transaction.void.mockRejectedValueOnce(new Error('Connection lost'));
+    const input = { ...settledRefundInput(10, 'sale'), context: { idempotency_key: 'void-request-1' } };
+    await expect(service.refundPayment(input)).rejects.toThrow();
+    const result = await service.refundPayment(input);
+    expect(gateway.transaction.void).toHaveBeenCalledTimes(1);
+    expect(gateway.transaction.void).toHaveBeenCalledWith('sale', { apiRequestKey: 'void-request-1' });
+    expect(lastRefundEntry(result.data)?.type).toBe('voided');
+    expect(gateway.transaction.refund).not.toHaveBeenCalled();
+  });
+
+  it('does not reconcile a partial refund against an already voided sale', async () => {
+    const { service, gateway } = buildService();
+    gateway.transaction.find.mockResolvedValue({ id: 'sale', status: 'voided', amount: '10.00' });
+    await expect(service.refundPayment({ ...settledRefundInput(5, 'sale'), context: { idempotency_key: 'partial' } })).rejects.toThrow();
+    expect(gateway.transaction.refund).not.toHaveBeenCalled();
+    expect(gateway.transaction.void).not.toHaveBeenCalled();
+  });
+
   it('refundPayment voids when transaction is authorized', async () => {
     const { service, gateway } = buildService();
 

@@ -239,3 +239,22 @@ Implementation detail: the provider passes `context.custom_fields` directly to B
 This plugin is licensed under the [MIT License](LICENSE).
 
 For more information, visit the [Braintree Documentation](https://developer.paypal.com/braintree/docs).
+
+## Refund retry keys
+
+The provider forwards `RefundPaymentInput.context.idempotency_key` to Braintree
+as `apiRequestKey` for both refunds and voids. This protects a gateway retry
+only when the caller supplies the **same key for the same logical refund**.
+The provider cannot infer which of two equal partial refunds is a retry.
+
+Use Medusa 2.22+ with a stable logical key supplied through the Payment Module's
+`refundPayment({ payment_id, amount, idempotency_key })` API. Keep that key for
+all retries, including after a failed attempt or lost response. Medusa versions
+that create a new refund-row key on each attempt do not provide this guarantee;
+upgrading the plugin alone does not make those retries safe. Keyless requests
+retain their previous behavior.
+
+The consumer implementation and real Payment Module retry regression are in
+[360training#2161](https://github.com/lambda-curry/360training/pull/2161): its
+order-edit recovery key is fixed per edit payment and provider payment, and a
+failed provider attempt is retried with the same gateway key and refund row.

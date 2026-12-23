@@ -660,35 +660,38 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
 
   /**
    * Medusa cancel hook: voids the Braintree transaction when status allows
-   * (authorized, submitted_for_settlement, or PayPal settling).
+   * (authorized, submitted_for_settlement, or PayPal settling). Reconciles a
+   * confirmed prior void when Medusa needs to retry its payment-row write.
    * @param input - Payment `data` with transaction id
    * @throws {MedusaError} `NOT_FOUND` when void fails or status is not voidable
    */
   async cancelPayment(input: CancelPaymentInput): Promise<CancelPaymentOutput> {
     const sessionData = await this.parsePaymentSessionData(input.data ?? {});
-    this.logDebug('cancelPayment', { transactionId: sessionData.transaction?.id });
-    const transaction = await this.retrieveTransaction(sessionData.transaction?.id as string);
+    const transactionId = sessionData.transaction?.id;
+    if (typeof transactionId !== 'string' || !transactionId) {
+      throw new MedusaError(MedusaError.Types.INVALID_DATA, 'Cancellation requires a Braintree transaction id');
+    }
+    this.logDebug('cancelPayment', { transactionId });
+    const transaction = await this.retrieveTransaction(transactionId);
 
-    if (!transaction) return {};
+    if (transaction.id !== transactionId) {
+      throw new MedusaError(MedusaError.Types.UNEXPECTED_STATE, 'Cancellation transaction identity mismatch');
+    }
+    if (transaction.status === 'voided') {
+      return { data: { ...input.data, transaction } };
+    }
 
     if (
       transaction.status === 'authorized' ||
       transaction.status === 'submitted_for_settlement' ||
       (transaction.status === 'settling' && transaction.paymentInstrumentType === 'paypal_account')
     ) {
-      const updatedTransaction = await this.gateway.transaction.void(transaction.id as string);
-
-      if (updatedTransaction) {
-        const updated = await this.retrieveTransaction(transaction.id);
-        return {
-          data: {
-            ...input.data,
-            transaction: updated,
-          },
-        };
+      await this.gateway.transaction.void(transactionId);
+      const updated = await this.retrieveTransaction(transactionId);
+      if (updated.id !== transactionId || updated.status !== 'voided') {
+        throw new MedusaError(MedusaError.Types.UNEXPECTED_STATE, 'Braintree cancellation is not confirmed');
       }
-
-      throw new MedusaError(MedusaError.Types.NOT_FOUND, `No payments found for transaction ${transaction.id}`);
+      return { data: { ...input.data, transaction: updated } };
     }
 
     throw new MedusaError(MedusaError.Types.NOT_FOUND, `Payment cannot be cancelled ${transaction.id}`);

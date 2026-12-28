@@ -12,6 +12,9 @@
 - Reject unsuccessful or empty client tokens for both guest and customer checkout. Only valid tokens enter the customer cache.
 - Omit missing shipping, billing, and line item fields so the SDK accepts sales without them.
 - Match settlement webhooks to payment sessions using either `medusaPaymentSessionId` or `medusa_payment_session_id`.
+- Forward Medusa idempotency keys on refunds and voids. Recognize a previously voided sale on a keyed full refund and avoid counting a replayed credit twice.
+- Require a full amount match when recording an imported void locally. A request key conflict alone no longer counts as an already refunded transaction.
+- Confirm cancellations against the original Braintree transaction ID and accept an already voided sale without another void.
 
 ## 0.2.6
 

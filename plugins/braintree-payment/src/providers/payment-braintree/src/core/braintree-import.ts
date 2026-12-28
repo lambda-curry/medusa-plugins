@@ -39,6 +39,7 @@ import { formatToTwoDecimalString, isFullSaleRefund } from '../../../../utils/fo
 import { BraintreeOptions, PaymentProviderKeys } from '../types';
 import { isBraintreeFailureResponse, throwOnBraintreeFailure } from './braintree-base';
 import type { BraintreeConstructorArgs } from './braintree-base';
+import { findSale, isRecoveredVoid, refundSale, requestKey, voidSale } from './transaction-requests';
 
 export interface BraintreeImportInitiatePaymentData {
   transactionId?: string;
@@ -49,6 +50,8 @@ export interface BraintreeImportPaymentSessionData {
   transactionId?: string;
   transaction?: Transaction | undefined;
   refundedTotal?: number;
+  /** Braintree credit IDs already included in the imported payment's local total. */
+  braintreeRefundIds?: string[];
   importedAsRefunded?: boolean;
   status: PaymentSessionStatus;
 }
@@ -116,6 +119,7 @@ class BraintreeImport extends AbstractPaymentProvider<BraintreeOptions> {
       transactionId: z.string().optional(),
       transaction: z.any().optional(),
       refundedTotal: z.number().optional().default(0),
+      braintreeRefundIds: z.array(z.string()).optional(),
       importedAsRefunded: z.boolean().optional().default(false),
       status: z.nativeEnum(PaymentSessionStatus).optional().default(PaymentSessionStatus.PENDING),
     });
@@ -229,59 +233,50 @@ class BraintreeImport extends AbstractPaymentProvider<BraintreeOptions> {
       );
     }
 
-    // If allowRefundOnRefunded is enabled, wrap the refund attempt in a try-catch
-    // to gracefully handle already-refunded transactions
-    if (this.options.allowRefundOnRefunded) {
-      try {
-        return await this.performRefundOrVoid(session, transactionId, refundAmountRounded, previouslyRefunded);
-      } catch (error) {
-        this.logErrorDetail('refundPayment (import)', error, {
-          transactionId,
-          refundAmount: refundAmountRounded,
-          previouslyRefunded,
-        });
-        // Check if the error is due to the transaction already being refunded
-        const errorMessage = error instanceof Error ? error.message : String(error);
-        const isAlreadyRefunded =
-          errorMessage.includes('already') ||
-          errorMessage.includes('refunded') ||
-          errorMessage.includes('cannot be refunded');
-
-        if (isAlreadyRefunded) {
-          this.logger.warn(
-            `Transaction ${transactionId} appears to be already refunded in Braintree. Recording refund locally only.`,
-          );
-          // Just update the local database without hitting Braintree again
-          return {
-            data: {
-              ...session,
-              refundedTotal: Number(formatToTwoDecimalString(previouslyRefunded + refundAmountRounded)),
-            },
-          };
-        }
-
-        // If it's a different error, re-throw it
-        throw error;
-      }
+    const apiRequestKey = requestKey(input.context);
+    const transaction = await findSale(this.gateway.transaction, transactionId);
+    if ((apiRequestKey || this.options.allowRefundOnRefunded) && isRecoveredVoid(transaction, refundAmountRounded)) {
+      return { data: { ...session, transaction, refundedTotal: refundAmountRounded } };
     }
 
-    // Default behavior: perform refund/void without catching errors
-    return await this.performRefundOrVoid(session, transactionId, refundAmountRounded, previouslyRefunded);
+    try {
+      return await this.performRefundOrVoid(
+        session,
+        transaction,
+        refundAmountRounded,
+        previouslyRefunded,
+        apiRequestKey,
+      );
+    } catch (error) {
+      if (!this.options.allowRefundOnRefunded) throw error;
+      this.logErrorDetail('refundPayment (import)', error, {
+        transactionId,
+        refundAmount: refundAmountRounded,
+        previouslyRefunded,
+      });
+      const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
+      // A request key can also be "already in use". That does not confirm a credit.
+      if (!message.includes('already') || !message.includes('refunded')) throw error;
+
+      this.logger.warn(
+        `Transaction ${transactionId} appears to be already refunded in Braintree. Recording refund locally only.`,
+      );
+      return {
+        data: {
+          ...session,
+          refundedTotal: Number(formatToTwoDecimalString(previouslyRefunded + refundAmountRounded)),
+        },
+      };
+    }
   }
 
   private async performRefundOrVoid(
     session: BraintreeImportPaymentSessionData,
-    transactionId: string,
+    transaction: Transaction,
     refundAmountRounded: number,
     previouslyRefunded: number,
+    apiRequestKey?: string,
   ): Promise<RefundPaymentOutput> {
-    const transaction = await this.gateway.transaction.find(transactionId);
-
-    // Explicit guard to verify transaction and transaction.id exist
-    if (!transaction || !transaction.id) {
-      throw new MedusaError(MedusaError.Types.NOT_FOUND, `Braintree transaction not found: ${transactionId}`);
-    }
-
     const shouldVoid = ['submitted_for_settlement', 'authorized'].includes(transaction.status);
 
     if (shouldVoid) {
@@ -295,7 +290,7 @@ class BraintreeImport extends AbstractPaymentProvider<BraintreeOptions> {
         );
       }
 
-      const cancelResponse = await this.gateway.transaction.void(transaction.id);
+      const cancelResponse = await voidSale(this.gateway.transaction, transaction.id, apiRequestKey);
 
       if (isBraintreeFailureResponse(cancelResponse)) {
         throwOnBraintreeFailure(cancelResponse, 'refundPayment (void)', this.logErrorDetail.bind(this), {
@@ -323,7 +318,12 @@ class BraintreeImport extends AbstractPaymentProvider<BraintreeOptions> {
 
     const refundAmountDecimal = formatToTwoDecimalString(refundAmountRounded);
 
-    const refundResponse = await this.gateway.transaction.refund(transaction.id, refundAmountDecimal);
+    const refundResponse = await refundSale(
+      this.gateway.transaction,
+      transaction.id,
+      refundAmountDecimal,
+      apiRequestKey,
+    );
 
     if (isBraintreeFailureResponse(refundResponse)) {
       throwOnBraintreeFailure(refundResponse, 'refundPayment (refund)', this.logErrorDetail.bind(this), {
@@ -332,6 +332,14 @@ class BraintreeImport extends AbstractPaymentProvider<BraintreeOptions> {
       });
     }
 
+    const creditId = refundResponse.transaction?.id;
+    if (apiRequestKey && creditId && creditId !== transaction.id) {
+      const ids = session.braintreeRefundIds ?? [];
+      if (ids.includes(creditId) || session.transaction?.id === creditId) {
+        return { data: { ...session } };
+      }
+      session.braintreeRefundIds = [...ids, creditId];
+    }
     return {
       data: {
         ...session,

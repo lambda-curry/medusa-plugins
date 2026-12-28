@@ -64,6 +64,7 @@ Add the following configuration to the `payment` section of your `medusa-config.
 - Support for 3D Secure authentication.
 - Webhook handling for payment updates.
 - Save payment methods for future transactions.
+- [Retry refunds and cancellations](../../../README.md#retrying-refunds-and-cancellations) with a stable Medusa `context.idempotency_key`.
 
 ### Creating Custom Fields in Braintree Dashboard
 

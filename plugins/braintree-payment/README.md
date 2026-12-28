@@ -54,6 +54,14 @@ TEST_FORCE_SETTLED=true|false
 - `BRAINTREE_LOGGING`: Optional. Set to `true` to enable plugin debug logging. Wire this to the provider `logging` option in `medusa-config.ts` (see below). Defaults to `false`.
 - `TEST_FORCE_SETTLED`: Optional. **Sandbox only.** Wire this to the provider `testForceSettled` option in `medusa-config.ts` (see below). Defaults to `false`. Do not enable in production.
 
+### Retrying refunds and cancellations
+
+Pass a stable `context.idempotency_key` for each refund or cancellation. Reuse it when retrying that operation after an interruption. Use a new key for a separate refund, even if the amount is identical. The provider forwards the key to Braintree as `apiRequestKey` on refund and void calls. Without a key the SDK receives the original positional arguments.
+
+For a keyed full refund, both providers recognize a matching sale that Braintree already shows as `voided`. A void reverses the entire sale and cannot confirm a partial refund. When Braintree returns the same credit ID again, the standard provider avoids duplicating the history entry and the imported provider avoids increasing the recorded total twice.
+
+The standard provider checks the original transaction ID and live `voided` status before completing `cancelPayment`. An already voided sale needs no further gateway write. Imported payment cancellations remain local.
+
 ### Testing refunds in sandbox
 
 In Braintree sandbox, transactions often remain in `authorized` or `submitted_for_settlement` status until they are settled. The provider routes refunds differently by status:
@@ -115,8 +123,8 @@ dependencies:[Modules.CACHE]
 - **enable3DSecure**: Enable 3D Secure authentication (`true` or `false`).
 - **savePaymentMethod**: Save payment methods for future use (default: `true`).
 - **autoCapture**: Automatically capture payments (default: `true`).
-- **allowRefundOnRefunded**: Allow refund attempts on already-refunded imported transactions (default: `false`).
-- **disableVoidTransactions**: When `true`, refunds never void; only `settled`/`settling` transactions may be refunded. Late requirement so future partial order refunds and order edits can be supported (void cancels the full authorization). Default: `false`. With this enabled, `authorized`/`submitted_for_settlement` refunds fail with `INVALID_DATA` (“cannot be refunded right now because it's in status …”); other non-refundable statuses fail with `NOT_FOUND` (“cannot be refunded because it's in status …”).
+- **allowRefundOnRefunded** defaults to `false`. Enable it to record an imported refund locally when the gateway reports the transaction was already refunded. A previously voided imported sale still requires a matching full amount, even when no key is supplied.
+- **disableVoidTransactions** defaults to `false`. Set it to `true` to reject partial refunds that would void the entire authorization. A full refund can still void an `authorized` or `submitted_for_settlement` sale.
 - **logging**: Enable verbose plugin debug logging (`true` or `false`, default: `false`). When `true`, the provider logs operation details (initiate, authorize, capture, refund, etc.) and expanded Braintree error context via Medusa's logger with a `[Braintree]` prefix. Set via `BRAINTREE_LOGGING=true` in `.env` or pass `logging: true` directly in provider options. Disable in production unless actively debugging.
 - **testForceSettled**: **Sandbox only.** When `true` **and** `environment` is `sandbox`, the refund flow settles the Braintree transaction via the sandbox testing API before attempting a refund. Use this to exercise the **refund** path (settled/settling) instead of the **void** path (authorized/submitted_for_settlement). Defaults to `false`. Ignored (with a warning) outside sandbox. Set via `TEST_FORCE_SETTLED=true` in `.env` wired to this option, or pass `testForceSettled: true` directly. Do not enable in production.
 

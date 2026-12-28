@@ -48,6 +48,7 @@ import Braintree from 'braintree';
 import { z } from 'zod';
 import { formatToTwoDecimalString, isFullSaleRefund } from '../../../../utils/format-amount';
 import type { BraintreeOptions, CustomFields } from '../types';
+import { findSale, isRecoveredVoid, refundSale, requestKey, voidSale } from './transaction-requests';
 
 /** Medusa DI container fields required by {@link BraintreeBase}. */
 export type BraintreeConstructorArgs = Record<string, unknown> & {
@@ -680,37 +681,36 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
   /**
    * Medusa cancel hook: voids the Braintree transaction when status allows
    * (authorized, submitted_for_settlement, or PayPal settling).
+   * Returns only after a live lookup confirms the requested sale is voided.
    * @param input - Payment `data` with transaction id
-   * @throws {MedusaError} `NOT_FOUND` when void fails or status is not voidable
    */
   async cancelPayment(input: CancelPaymentInput): Promise<CancelPaymentOutput> {
     const sessionData = await this.parsePaymentSessionData(input.data ?? {});
-    this.logDebug('cancelPayment', { transactionId: sessionData.transaction?.id });
-    const transaction = await this.retrieveTransaction(sessionData.transaction?.id as string);
-
-    if (!transaction) return {};
-
-    if (
-      transaction.status === 'authorized' ||
-      transaction.status === 'submitted_for_settlement' ||
-      (transaction.status === 'settling' && transaction.paymentInstrumentType === 'paypal_account')
-    ) {
-      const updatedTransaction = await this.gateway.transaction.void(transaction.id as string);
-
-      if (updatedTransaction) {
-        const updated = await this.retrieveTransaction(transaction.id);
-        return {
-          data: {
-            ...input.data,
-            transaction: updated,
-          },
-        };
-      }
-
-      throw new MedusaError(MedusaError.Types.NOT_FOUND, `No payments found for transaction ${transaction.id}`);
+    const transactionId = sessionData.transaction?.id;
+    if (typeof transactionId !== 'string' || !transactionId.trim()) {
+      throw new MedusaError(MedusaError.Types.INVALID_DATA, 'Cancellation requires a Braintree transaction id');
     }
 
-    throw new MedusaError(MedusaError.Types.NOT_FOUND, `Payment cannot be cancelled ${transaction.id}`);
+    this.logDebug('cancelPayment', { transactionId });
+    const transaction = await findSale(this.gateway.transaction, transactionId);
+    if (transaction.status === 'voided') {
+      return { data: { ...input.data, transaction } };
+    }
+
+    const settlingPayPal = transaction.status === 'settling' && transaction.paymentInstrumentType === 'paypal_account';
+    if (!isVoidableRefundStatus(transaction.status) && !settlingPayPal) {
+      throw new MedusaError(MedusaError.Types.NOT_FOUND, `Payment cannot be cancelled ${transactionId}`);
+    }
+
+    await voidSale(this.gateway.transaction, transactionId, requestKey(input.context));
+    const updated = await findSale(this.gateway.transaction, transactionId);
+    if (updated.status !== 'voided') {
+      throw new MedusaError(
+        MedusaError.Types.UNEXPECTED_STATE,
+        `Braintree cancellation is not confirmed for ${transactionId}`,
+      );
+    }
+    return { data: { ...input.data, transaction: updated } };
   }
 
   /**
@@ -1152,7 +1152,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
   }
 
   /**
-   * Builds refund output `data`, appending one entry to `braintreeRefunds` history.
+   * Builds refund output `data` with one history entry per gateway result.
    * Reads prior history from `braintreeRefunds` (preferred) or leftover `braintreeRefund`.
    * Writes only `braintreeRefunds` so the two keys cannot drift.
    * Session `data.transaction` stays the original sale so later partial refunds
@@ -1167,6 +1167,12 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
     entry: BraintreeRefundHistoryEntry,
   ): RefundPaymentOutput {
     const prior = this.readRefundHistory(input.data);
+    const resultId = entry.transaction.id;
+    const recorded =
+      requestKey(input.context) &&
+      resultId &&
+      (entry.type === 'voided' || resultId !== transaction.id) &&
+      prior.some((item) => item?.type === entry.type && item.transaction?.id === resultId);
     const data = { ...(input.data ?? {}) };
     delete data.braintreeRefund;
 
@@ -1174,7 +1180,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
       data: {
         ...data,
         transaction,
-        braintreeRefunds: [...prior, entry],
+        braintreeRefunds: recorded ? prior : [...prior, entry],
       },
     };
   }
@@ -1205,7 +1211,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
     }
 
     return {
-      transaction: await this.retrieveTransaction(transactionId),
+      transaction: await findSale(this.gateway.transaction, transactionId),
       refundAmount,
     };
   }
@@ -1224,7 +1230,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
     }
 
     await this.gateway.testing.settle(transaction.id);
-    return this.retrieveTransaction(transaction.id);
+    return findSale(this.gateway.transaction, transaction.id);
   }
 
   /**
@@ -1265,14 +1271,19 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
    * the gateway record (credit `r1` or voided sale) for `braintreeRefunds[]` only.
    * @param action - Void or refund with target transaction
    * @param refundAmount - Amount used for refund calls (ignored for void)
+   * @param apiRequestKey - Optional Medusa idempotency key for this refund
    * @throws {MedusaError} Via {@link requireGatewayTransaction} / {@link rethrowGatewayError}
    */
-  private async executeRefundAction(action: RefundAction, refundAmount: number): Promise<Transaction> {
+  private async executeRefundAction(
+    action: RefundAction,
+    refundAmount: number,
+    apiRequestKey?: string,
+  ): Promise<Transaction> {
     const { transaction, kind } = action;
 
     try {
       if (kind === 'voided') {
-        const response = await this.gateway.transaction.void(transaction.id);
+        const response = await voidSale(this.gateway.transaction, transaction.id, apiRequestKey);
         this.logDebug('refundPayment void response', { response });
         return await this.requireGatewayTransaction(
           response,
@@ -1287,7 +1298,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
         `Refunding transaction: ${transaction.id} with amount: ${refundAmountDecimal} (created from ${refundAmount})`,
       );
 
-      const response = await this.gateway.transaction.refund(transaction.id, refundAmountDecimal);
+      const response = await refundSale(this.gateway.transaction, transaction.id, refundAmountDecimal, apiRequestKey);
       this.logDebug('refundPayment refund response', { response });
       return await this.requireGatewayTransaction(
         response,
@@ -1311,8 +1322,13 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
    */
   async refundPayment(input: RefundPaymentInput): Promise<RefundPaymentOutput> {
     const { transaction, refundAmount } = await this.loadRefundContext(input);
+    const apiRequestKey = requestKey(input.context);
+    if (apiRequestKey && isRecoveredVoid(transaction, refundAmount)) {
+      return this.buildRefundPaymentOutput(input, transaction, { type: 'voided', transaction });
+    }
+
     const action = await this.resolveRefundAction(transaction, refundAmount);
-    const resultTransaction = await this.executeRefundAction(action, refundAmount);
+    const resultTransaction = await this.executeRefundAction(action, refundAmount, apiRequestKey);
 
     return this.buildRefundPaymentOutput(input, action.transaction, {
       type: action.kind,

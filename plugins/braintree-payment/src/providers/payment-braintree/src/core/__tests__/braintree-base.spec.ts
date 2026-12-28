@@ -21,7 +21,7 @@ const lastRefundEntry = (data: unknown): RefundHistoryEntry | undefined => {
   return history?.[history.length - 1];
 };
 
-const buildService = (overrideOptions?: Partial<BraintreeOptions>) => {
+const createService = (overrideOptions?: Partial<BraintreeOptions>) => {
   const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() } as any;
   const cache = { get: jest.fn(), set: jest.fn() } as any;
 
@@ -44,6 +44,21 @@ const buildService = (overrideOptions?: Partial<BraintreeOptions>) => {
   } as BraintreeOptions;
 
   const service = new BraintreeProviderService(container, options);
+  return { service, logger, cache };
+};
+
+// Stub only the transport so SDK validation, result objects, and webhook signatures stay real.
+const buildServiceWithSdk = (overrideOptions?: Partial<BraintreeOptions>) => {
+  const fixture = createService(overrideOptions);
+  const gateway = fixture.service.init();
+  const request = () => jest.fn<(path: string, body?: unknown) => Promise<unknown>>();
+  const http = { get: request(), post: request(), put: request(), delete: request() };
+  Object.assign(gateway, { http });
+  return { ...fixture, gateway, http };
+};
+
+const buildService = (overrideOptions?: Partial<BraintreeOptions>) => {
+  const { service, logger, cache } = createService(overrideOptions);
 
   // Replace gateway with a mock implementation
   const gateway = {
@@ -89,29 +104,98 @@ describe('BraintreeProviderService core behaviors', () => {
     const { service, gateway, cache } = buildService();
     cache.get.mockResolvedValueOnce('cached-token');
 
-    const token = await (service as any).getValidClientToken('cust_1');
+    const token = await service.getValidClientToken('cust_1', undefined);
 
     expect(token).toBe('cached-token');
+    expect(cache.get).toHaveBeenCalledWith('braintree:clientToken:cust_1');
     expect(gateway.clientToken.generate).not.toHaveBeenCalled();
+    expect(cache.set).not.toHaveBeenCalled();
   });
 
-  it('generates and caches client token when missing, with correct TTL', async () => {
+  it.each([null, '   ', { token: 'invalid' }])('replaces an unusable cached token (%p)', async (cachedToken) => {
     const { service, gateway, cache } = buildService();
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2020-01-01T00:00:00Z'));
 
-    cache.get.mockResolvedValueOnce(null);
-    gateway.clientToken.generate.mockResolvedValueOnce({ clientToken: 'new-token' });
+    cache.get.mockResolvedValueOnce(cachedToken);
+    gateway.clientToken.generate.mockResolvedValueOnce({ success: true, clientToken: 'new-token' });
 
-    const token = await (service as any).getValidClientToken('cust_2');
+    const token = await service.getValidClientToken('cust_2', undefined);
 
     expect(token).toBe('new-token');
-    expect(cache.set).toHaveBeenCalled();
-    const setArgs = cache.set.mock.calls[0];
-    // [key, value, ttlSeconds]
-    expect(setArgs[1]).toBe('new-token');
-    // 24h - 1s
-    expect(setArgs[2]).toBe(24 * 3600 - 1);
+    expect(cache.set).toHaveBeenCalledWith('braintree:clientToken:cust_2', 'new-token', 24 * 3600 - 1);
+  });
+
+  it('starts each guest session with a fresh SDK token without using the customer cache', async () => {
+    const { service, cache, http } = buildServiceWithSdk();
+    http.post
+      .mockResolvedValueOnce({ clientToken: { value: 'first-token' } })
+      .mockResolvedValueOnce({ clientToken: { value: 'second-token' } });
+
+    const input = { amount: 10, currency_code: 'USD', data: { paymentMethodNonce: 'guest-nonce' } };
+    const first = await service.initiatePayment({ ...input, context: { idempotency_key: 'session_1' } });
+    const second = await service.initiatePayment({ ...input, context: { idempotency_key: 'session_2' } });
+
+    expect(first).toMatchObject({
+      id: 'session_1',
+      data: { client_token: 'first-token', payment_method_nonce: 'guest-nonce' },
+    });
+    expect(second.data?.client_token).toBe('second-token');
+    expect(cache.get).not.toHaveBeenCalled();
+    expect(cache.set).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { checkout: 'guest', customer: undefined },
+    { checkout: 'customer', customer: { id: 'cust_1', email: 'customer@example.com' } },
+  ])('rejects $checkout checkout when the SDK returns a token error', async ({ customer }) => {
+    const { service, cache, logger, http } = buildServiceWithSdk({ logging: true });
+    http.post.mockResolvedValueOnce({ apiErrorResponse: { message: 'Invalid merchant account', errors: {} } });
+
+    await expect(
+      service.initiatePayment({
+        amount: 10,
+        currency_code: 'USD',
+        context: { idempotency_key: 'session_1', customer },
+      }),
+    ).rejects.toMatchObject({ type: MedusaError.Types.INVALID_ARGUMENT, message: 'Failed to generate client token' });
+    expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('Invalid merchant account'));
+    expect(cache.set).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { reason: 'missing result', response: undefined },
+    { reason: 'unsuccessful result', response: { success: false, clientToken: 'do-not-use' } },
+    { reason: 'missing token', response: { success: true } },
+    { reason: 'blank token', response: { success: true, clientToken: '   ' } },
+  ])('never returns or caches a token for a $reason', async ({ response }) => {
+    const { service, gateway, cache } = buildService();
+    gateway.clientToken.generate.mockResolvedValueOnce(response);
+
+    await expect(service.getValidClientToken('cust_1', undefined)).resolves.toBeNull();
+    expect(cache.set).not.toHaveBeenCalled();
+  });
+
+  it('allows a clean retry after a token request throws', async () => {
+    const { service, gateway, cache } = buildService();
+    const input = {
+      amount: 10,
+      currency_code: 'USD',
+      context: { idempotency_key: 'session_1', customer: { id: 'cust_1', email: 'customer@example.com' } },
+    };
+    gateway.clientToken.generate
+      .mockRejectedValueOnce(new Error('Gateway timed out'))
+      .mockResolvedValueOnce({ success: true, clientToken: 'retry-token' });
+
+    await expect(service.initiatePayment(input)).rejects.toMatchObject({
+      type: MedusaError.Types.INVALID_DATA,
+      message: 'Failed to generate client token: Gateway timed out',
+    });
+    expect(cache.set).not.toHaveBeenCalled();
+
+    const session = await service.initiatePayment(input);
+    expect(session.data?.client_token).toBe('retry-token');
+    expect(cache.set).toHaveBeenCalledWith('braintree:clientToken:cust_1', 'retry-token', expect.any(Number));
   });
 
   it('authorizePayment creates a sale with decimal string amount (2dp) and returns captured when autoCapture=true', async () => {
@@ -139,6 +223,65 @@ describe('BraintreeProviderService core behaviors', () => {
     const saleArgs = gateway.transaction.sale.mock.calls[0][0];
     expect(saleArgs.amount).toBe('10.00');
     expect(result.status).toBe('captured');
+  });
+
+  it('authorizes a sale with custom_fields and no addresses or line items through the SDK', async () => {
+    const { service, http } = buildServiceWithSdk();
+    const transaction = { id: 't1', status: 'submitted_for_settlement', amount: '10.00' };
+    http.post.mockResolvedValueOnce({ transaction });
+    http.get.mockResolvedValue({ transaction });
+
+    const result = await service.authorizePayment({
+      data: { amount: 10, currency_code: 'USD', payment_method_nonce: 'fake-nonce' },
+      context: { custom_fields: { medusa_payment_session_id: 'sess_123' } },
+    });
+
+    expect(result.status).toBe('captured');
+    expect(http.post).toHaveBeenCalledWith(expect.any(String), {
+      transaction: expect.objectContaining({ customFields: { medusa_payment_session_id: 'sess_123' } }),
+    });
+  });
+
+  it('forwards addresses and line items and prefers customFields when both aliases are present', async () => {
+    const { service, gateway } = buildService();
+    const transaction = { id: 't2', status: 'authorized', amount: '10.00' };
+    gateway.transaction.sale.mockResolvedValueOnce({ success: true, transaction });
+    gateway.transaction.find.mockResolvedValue(transaction);
+    const context = {
+      billing: { postalCode: '10001' },
+      shipping: { postalCode: '90210' },
+      lineItems: [{ name: 'Item', kind: 'debit', quantity: '1', unitAmount: '10.00', totalAmount: '10.00' }],
+      customFields: { cart_id: 'cart_1' },
+    };
+
+    await service.authorizePayment({
+      data: { amount: 10, currency_code: 'USD', payment_method_nonce: 'fake-nonce' },
+      context: { ...context, custom_fields: { cart_id: 'cart_2' } },
+    });
+
+    expect(gateway.transaction.sale).toHaveBeenCalledWith(expect.objectContaining(context));
+  });
+
+  it('submits a 3D Secure authorization only once when checkout retries an existing sale', async () => {
+    const { service, http } = buildServiceWithSdk({ enable3DSecure: true, autoCapture: false });
+    const transaction = { id: 'sale_1-2', status: 'authorized', amount: '10.00' };
+    http.post.mockResolvedValueOnce({ transaction });
+    http.get.mockResolvedValue({ transaction });
+
+    const first = await service.authorizePayment({
+      data: { amount: 10, currency_code: 'USD', payment_method_nonce: 'verified-nonce' },
+      context: { billing: { postalCode: '10001' } },
+    });
+    const retry = await service.authorizePayment({ data: first.data });
+
+    expect(retry.status).toBe('authorized');
+    expect(http.post).toHaveBeenCalledTimes(1);
+    expect(http.post).toHaveBeenCalledWith(expect.any(String), {
+      transaction: expect.objectContaining({
+        paymentMethodNonce: 'verified-nonce',
+        options: expect.objectContaining({ submitForSettlement: false, threeDSecure: { required: true } }),
+      }),
+    });
   });
 
   it('authorizePayment surfaces validation errors when Braintree returns an unknown error message', async () => {
@@ -200,6 +343,44 @@ describe('BraintreeProviderService core behaviors', () => {
 
     const data = result.data as unknown as BraintreePaymentSessionData;
     expect(data?.transaction?.id).toBe('t1');
+  });
+
+  it('does not submit a second capture when settlement has already started', async () => {
+    const { service, gateway } = buildService();
+    const transaction = { id: 't1', status: 'submitted_for_settlement', amount: '10.00' };
+    gateway.transaction.find.mockResolvedValue(transaction);
+
+    const result = await service.capturePayment({
+      data: { amount: 10, currency_code: 'USD', transaction: { id: 't1', status: 'authorized' } },
+    });
+
+    expect(result.data?.transaction).toEqual(transaction);
+    expect(gateway.transaction.submitForSettlement).not.toHaveBeenCalled();
+  });
+
+  it('voids an authorization when deleting a payment and returns its refreshed status', async () => {
+    const { service, http } = buildServiceWithSdk();
+    const transaction = { id: 'sale_1-2', status: 'authorized' };
+    const voided = { ...transaction, status: 'voided' };
+    http.get.mockResolvedValueOnce({ transaction }).mockResolvedValueOnce({ transaction: voided });
+    http.put.mockResolvedValueOnce({ transaction: voided });
+
+    const result = await service.deletePayment({ data: { amount: 10, currency_code: 'USD', transaction } });
+
+    expect(http.put).toHaveBeenCalledWith(expect.stringMatching(/\/transactions\/sale_1-2\/void$/), null);
+    expect(result.data?.transaction).toMatchObject(voided);
+  });
+
+  it('refuses to void a sale that settled after the session was saved', async () => {
+    const { service, gateway } = buildService();
+    gateway.transaction.find.mockResolvedValueOnce({ id: 't1', status: 'settled' });
+
+    await expect(
+      service.cancelPayment({
+        data: { amount: 10, currency_code: 'USD', transaction: { id: 't1', status: 'authorized' } },
+      }),
+    ).rejects.toMatchObject({ type: MedusaError.Types.NOT_FOUND });
+    expect(gateway.transaction.void).not.toHaveBeenCalled();
   });
 
   it('refundPayment voids when transaction is authorized', async () => {
@@ -798,6 +979,52 @@ describe('BraintreeProviderService core behaviors', () => {
     expect((result.data as RefundResultData)?.braintreeRefund).toBeUndefined();
   });
 
+  it('vaults a nonce under the Braintree customer ID returned when creating the account holder', async () => {
+    const { service, http } = buildServiceWithSdk();
+    const customer = { id: 'medusa_1', email: 'customer@example.com' };
+    http.post
+      .mockResolvedValueOnce({ customer: { id: 'bt_1-2' } })
+      .mockResolvedValueOnce({ creditCard: { token: 'card_1' } });
+
+    const holder = await service.createAccountHolder({ context: { customer } });
+    const saved = await service.savePaymentMethod({
+      data: { amount: 10, currency_code: 'USD', payment_method_nonce: 'card-nonce' },
+      context: { account_holder: { data: holder.data! }, customer },
+    });
+
+    expect(http.post).toHaveBeenLastCalledWith(expect.stringMatching(/\/payment_methods$/), {
+      paymentMethod: { customerId: 'bt_1-2', paymentMethodNonce: 'card-nonce' },
+    });
+    expect(saved.id).toBe('card_1');
+  });
+
+  it('preserves existing customer details when updating only the email', async () => {
+    const { service, http } = buildServiceWithSdk();
+    const customer = { id: 'bt_1-2', firstName: 'Sam', lastName: 'Lee', email: 'old@example.com' };
+    const email = 'new@example.com';
+    http.get.mockResolvedValueOnce({ customer });
+    http.put.mockResolvedValueOnce({ customer: { ...customer, email } });
+
+    const result = await service.updateAccountHolder({
+      context: { account_holder: { data: { id: customer.id } }, customer: { id: 'medusa_1', email } },
+    });
+
+    expect(http.put).toHaveBeenCalledWith(expect.stringMatching(/\/customers\/bt_1-2$/), {
+      customer: expect.objectContaining({ firstName: 'Sam', lastName: 'Lee', email }),
+    });
+    expect(result.data?.email).toBe(email);
+  });
+
+  it('does not delete a customer if the SDK rejects the stored ID', async () => {
+    const { service, http } = buildServiceWithSdk();
+
+    await expect(
+      service.deleteAccountHolder({ context: { account_holder: { data: { id: 'invalid id' } } } }),
+    ).rejects.toMatchObject({ type: MedusaError.Types.INVALID_DATA });
+    expect(http.get).not.toHaveBeenCalled();
+    expect(http.delete).not.toHaveBeenCalled();
+  });
+
   it('getPaymentStatus maps provider status correctly', async () => {
     const { service, gateway } = buildService();
     const input = { data: { braintreeTransaction: { id: 't3' } } } as any;
@@ -823,6 +1050,21 @@ describe('BraintreeProviderService core behaviors', () => {
     const result = await service.getWebhookActionAndData({ data: payloadStr } as any);
     expect(result.action).toBe(PaymentActions.SUCCESSFUL);
     expect((result as any).data.session_id).toBe('sess_123');
+  });
+
+  it('matches a signed settlement decline using the camelCase session ID returned by the SDK', async () => {
+    const { service, gateway, http } = buildServiceWithSdk();
+    const sample = await gateway.webhookTesting.sampleNotification('transaction_settlement_declined', 't4');
+    const transaction = { id: 't4', amount: '12.34', customFields: { medusaPaymentSessionId: 'sess_123' } };
+    http.get.mockResolvedValueOnce({ transaction });
+
+    const result = await service.getWebhookActionAndData({
+      data: { ...sample },
+      rawData: new URLSearchParams({ ...sample }).toString(),
+      headers: {},
+    });
+
+    expect(result).toEqual({ action: PaymentActions.FAILED, data: { session_id: 'sess_123', amount: '12.34' } });
   });
 
   it('getWebhookActionAndData tolerates transactions without customFields', async () => {

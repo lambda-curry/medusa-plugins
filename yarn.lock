@@ -2608,10 +2608,10 @@ __metadata:
     "@medusajs/test-utils": "npm:^2.15.2"
     "@medusajs/ui": "npm:^4.1.5"
     "@swc/core": "npm:^1.7.28"
-    "@types/braintree": "npm:^3.3.14"
+    "@types/braintree": "npm:^3.4.6"
     "@types/jest": "npm:^29.5.12"
     "@types/jsonwebtoken": "npm:^9.0.10"
-    braintree: "npm:^3.38.0"
+    braintree: "npm:^3.41.1"
     jest: "npm:^29.7.0"
     jsonwebtoken: "npm:^9.0.2"
     ts-jest: "npm:^29.2.5"
@@ -10470,12 +10470,12 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@types/braintree@npm:^3.3.14":
-  version: 3.4.4
-  resolution: "@types/braintree@npm:3.4.4"
+"@types/braintree@npm:^3.4.6":
+  version: 3.4.6
+  resolution: "@types/braintree@npm:3.4.6"
   dependencies:
     "@types/node": "npm:*"
-  checksum: 10c0/51f41b2e21d1b2f6d494cfcd5010bcab4bd428fd1f85ed18128764d9ac5e433857881866e5275352f2d65f3cb454926aa51f57969ee7d9bfb0d4953e64170d48
+  checksum: 10c0/9b3fd26ead1262a560a3b55b3ce3cb32cbf6327f6ca5f4982c31564fcd96a7f4ed1f8aca6f8e9704b73d32e105d0cd0a280fa529eb4aaaf8f54314074b83a602
   languageName: node
   linkType: hard
 
@@ -11400,14 +11400,14 @@ __metadata:
   languageName: node
   linkType: hard
 
-"braintree@npm:^3.38.0":
-  version: 3.38.0
-  resolution: "braintree@npm:3.38.0"
+"braintree@npm:^3.41.1":
+  version: 3.41.1
+  resolution: "braintree@npm:3.41.1"
   dependencies:
     "@braintree/wrap-promise": "npm:2.1.0"
     dateformat: "npm:4.5.1"
     xml2js: "npm:0.5.0"
-  checksum: 10c0/74b6be03a5fcf615a47092dcf3af819d40431d621c21c5c64b447de2495df5e84da62ddcbf03211d8850fa8679512320abd213e1b93e7c620eb496f9ab81671e
+  checksum: 10c0/559e38c48328637a2ee189e3e0fa3936ad87eb0bd764ca1e206d70e8c56bf421112534a55d10587b2e90b2aba3e1928c5eb845824a7a5da98c508b742fdfab13
   languageName: node
   linkType: hard
 

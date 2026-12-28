@@ -181,7 +181,7 @@ For more information, see the [Braintree Webhooks documentation](https://develop
 
 ### Adding Custom Fields in the Braintree Dashboard
 
-To use custom fields, create them in your Braintree dashboard (API names must be lowercase). You will provide their values when calling `authorizePayment` via `context.custom_fields`.
+Create the custom fields you want to send in your Braintree dashboard. Use lowercase API names.
 
 1. **Navigate to:**  
    `Account Settings` → `Transactions` → `Custom Fields`
@@ -197,17 +197,13 @@ To use custom fields, create them in your Braintree dashboard (API names must be
 | Cart Id                   | `cart_id`                   | Cart Id             | Store and Pass back |
 | Customer Id               | `customer_id`               | Customer Id         | Store and Pass back |
 
-> Note
-> - Braintree only accepts values for custom fields that exist in your dashboard and match the field API names (lowercase).
-> - If you rely on webhooks that read `medusa_payment_session_id`, include that key in `context.custom_fields` when you call `authorizePayment`.
-### Passing Custom Fields to authorizePayment
+### Passing custom fields to `authorizePayment`
 
-Custom fields are forwarded to Braintree when the provider creates the transaction during `authorizePayment`. Provide them on the `context` as `custom_fields`.
+Pass a map of Braintree API names to string values in `context.customFields` or its alias `context.custom_fields`. If you pass both, the provider uses `customFields` and ignores `custom_fields`.
 
-Example:
+To match settlement webhooks to Medusa payments, set `medusa_payment_session_id` to the Medusa payment session ID and enable **Store and Pass back** for that field. The provider reads both `medusaPaymentSessionId` and `medusa_payment_session_id` from the transaction.
 
 ```ts
-// Example shape; Medusa calls the provider under the hood.
 await braintreeProvider.authorizePayment({
   data: {
     amount: 10, // standard currency units; converted to "10.00"
@@ -217,22 +213,15 @@ await braintreeProvider.authorizePayment({
   context: {
     idempotency_key: 'sess_123',
     customer: { id: 'cust_123', email: 'c@example.com' },
-    custom_fields: {
+    customFields: {
       medusa_payment_session_id: 'sess_123',
       cart_id: 'cart_123',
       customer_id: 'cust_123',
     },
-    // Optional: shipping_address, billing_address, totals, items
+    // Optional Braintree fields include shipping, billing, and lineItems.
   },
 });
 ```
-
-Requirements and tips:
-- Provide `custom_fields` as an object of `API name -> string value`.
-- Only fields that exist in Braintree will be accepted.
-- For webhook correlation, set `medusa_payment_session_id` to your Medusa payment session or idempotency key.
-
-Implementation detail: the provider passes `context.custom_fields` directly to Braintree’s `customFields` in the sale request (`plugins/braintree-payment/src/providers/payment-braintree/src/core/braintree-base.ts:402`).
 
 ## License
 

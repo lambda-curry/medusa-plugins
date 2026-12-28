@@ -43,7 +43,6 @@ Add the following configuration to the `payment` section of your `medusa-config.
     enable3DSecure: process.env.BRAINTREE_ENABLE_3D_SECURE === 'true',
     savePaymentMethod: true,
     autoCapture: true,
-    customFields: ['medusa_payment_session_id', 'cart_id', 'customer_id'],
   }
 }
 ```
@@ -58,7 +57,6 @@ Add the following configuration to the `payment` section of your `medusa-config.
 - **savePaymentMethod**: Save payment methods for future use (default: `true`).
 - **autoCapture**: Automatically capture payments (default: `true`).
 - **defaultCurrencyCode**: The default currency to use. This is optional
-- **customFields**: Array of Braintree custom field API names permitted to be forwarded from `data.custom_fields`. If empty or omitted, no user-provided custom fields are sent.
 
 ## Features
 
@@ -79,14 +77,11 @@ Common examples:
 - `cart_id`: Cart Id
 - `customer_id`: Customer Id
 
-Only fields listed in `options.customFields` and supplied in `data.custom_fields` are forwarded.
-
 ### Supplying Custom Fields and Order ID
 
-- `data.custom_fields`: object map of API name → value. Values are coerced to strings; only whitelisted keys are sent.
-- `data.order_id`: string forwarded as Braintree `orderId` in the sale request.
+Pass custom fields to `authorizePayment` in `context.customFields` or `context.custom_fields`. If both are present, `customFields` takes precedence. Pass the order ID in `context.orderId`.
 
-Update behavior: `updatePayment` merges `custom_fields` by overwriting existing keys but keeping unspecified ones.
+Include `medusa_payment_session_id` to match settlement webhooks to the payment session. See the [sale example](../../../README.md#passing-custom-fields-to-authorizepayment).
 
 ## License
 

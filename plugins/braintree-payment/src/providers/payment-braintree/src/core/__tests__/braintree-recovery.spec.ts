@@ -142,6 +142,37 @@ test('keys an imported refund and counts a replayed credit once', async () => {
   expect(retry.data?.refundedTotal).toBe(3);
 });
 
+test('a new imported refund preserves the legacy credit when it replaces transaction', async () => {
+  const { service, http } = arrange(BraintreeImportService);
+  http.get.mockResolvedValue({ transaction: settled });
+  http.post
+    .mockResolvedValueOnce({ transaction: { id: 'credit2' } })
+    .mockResolvedValueOnce({ transaction: { id: 'credit1' } });
+  const previous = { transactionId: 'sale', transaction: { id: 'credit1' }, refundedTotal: 3 };
+  const next = await service.refundPayment({
+    amount: 3,
+    data: previous,
+    context: { idempotency_key: 'refund-2' },
+  });
+  expect(next.data).toMatchObject({
+    transaction: { id: 'credit2' },
+    refundedTotal: 6,
+    braintreeRefundIds: ['credit1', 'credit2'],
+  });
+
+  const replay = await service.refundPayment({ amount: 3, data: next.data, context });
+  expect(replay.data?.refundedTotal).toBe(6);
+  expect(replay.data?.braintreeRefundIds).toEqual(['credit1', 'credit2']);
+});
+
+test('a first imported credit records only its own ID even without a request key', async () => {
+  const { service, http } = arrange(BraintreeImportService);
+  http.get.mockResolvedValue({ transaction: settled });
+  http.post.mockResolvedValue({ transaction: { id: 'credit1' } });
+  const result = await service.refundPayment({ amount: 3, data: { transactionId: 'sale', transaction: settled } });
+  expect(result.data?.braintreeRefundIds).toEqual(['credit1']);
+});
+
 test('an older imported refund replay preserves distinct credits of the same amount', async () => {
   const { service, http } = arrange(BraintreeImportService);
   http.get.mockResolvedValue({ transaction: settled });

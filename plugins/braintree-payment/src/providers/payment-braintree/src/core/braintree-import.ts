@@ -333,16 +333,27 @@ class BraintreeImport extends AbstractPaymentProvider<BraintreeOptions> {
     }
 
     const creditId = refundResponse.transaction?.id;
-    if (apiRequestKey && creditId && creditId !== transaction.id) {
-      const ids = session.braintreeRefundIds ?? [];
-      if (ids.includes(creditId) || session.transaction?.id === creditId) {
-        return { data: { ...session } };
+    // Older sessions kept only the latest credit in transaction. Preserve it before replacing it.
+    const ids = new Set(session.braintreeRefundIds);
+    const previous = session.transaction;
+    if (
+      previous?.id &&
+      previous.id !== transaction.id &&
+      (!previous.type || previous.type === 'credit') &&
+      (!previous.refundedTransactionId || previous.refundedTransactionId === transaction.id)
+    ) {
+      ids.add(previous.id);
+    }
+    if (creditId && creditId !== transaction.id) {
+      if (ids.has(creditId)) {
+        return { data: { ...session, braintreeRefundIds: [...ids] } };
       }
-      session.braintreeRefundIds = [...ids, creditId];
+      ids.add(creditId);
     }
     return {
       data: {
         ...session,
+        braintreeRefundIds: [...ids],
         transaction: refundResponse.transaction ?? transaction,
         refundedTotal: Number(formatToTwoDecimalString(previouslyRefunded + refundAmountRounded)),
       },

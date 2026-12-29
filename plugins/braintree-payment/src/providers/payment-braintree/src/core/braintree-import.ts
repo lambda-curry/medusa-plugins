@@ -37,7 +37,7 @@ import Braintree, { Transaction } from 'braintree';
 import { z } from 'zod';
 import { formatToTwoDecimalString, isFullSaleRefund } from '../../../../utils/format-amount';
 import { BraintreeOptions, PaymentProviderKeys } from '../types';
-import { isBraintreeFailureResponse, throwOnBraintreeFailure } from './braintree-base';
+import { buildBraintreeError, isBraintreeFailureResponse, throwOnBraintreeFailure } from './braintree-base';
 import type { BraintreeConstructorArgs } from './braintree-base';
 import { findSale, isRecoveredVoid, refundSale, requestKey, voidSale } from './transaction-requests';
 
@@ -234,12 +234,11 @@ class BraintreeImport extends AbstractPaymentProvider<BraintreeOptions> {
     }
 
     const apiRequestKey = requestKey(input.context);
-    const transaction = await findSale(this.gateway.transaction, transactionId);
-    if ((apiRequestKey || this.options.allowRefundOnRefunded) && isRecoveredVoid(transaction, refundAmountRounded)) {
-      return { data: { ...session, transaction, refundedTotal: refundAmountRounded } };
-    }
-
     try {
+      const transaction = await findSale(this.gateway.transaction, transactionId);
+      if ((apiRequestKey || this.options.allowRefundOnRefunded) && isRecoveredVoid(transaction, refundAmountRounded)) {
+        return { data: { ...session, transaction, refundedTotal: refundAmountRounded } };
+      }
       return await this.performRefundOrVoid(
         session,
         transaction,
@@ -248,25 +247,31 @@ class BraintreeImport extends AbstractPaymentProvider<BraintreeOptions> {
         apiRequestKey,
       );
     } catch (error) {
-      if (!this.options.allowRefundOnRefunded) throw error;
-      this.logErrorDetail('refundPayment (import)', error, {
-        transactionId,
-        refundAmount: refundAmountRounded,
-        previouslyRefunded,
-      });
-      const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
-      // A request key can also be "already in use". That does not confirm a credit.
-      if (!message.includes('already') || !message.includes('refunded')) throw error;
-
-      this.logger.warn(
-        `Transaction ${transactionId} appears to be already refunded in Braintree. Recording refund locally only.`,
-      );
-      return {
-        data: {
-          ...session,
-          refundedTotal: Number(formatToTwoDecimalString(previouslyRefunded + refundAmountRounded)),
-        },
-      };
+      // Preserve the explicit legacy response for unkeyed imports only. A message
+      // cannot identify the credit for an idempotent refund.
+      if (
+        !apiRequestKey &&
+        this.options.allowRefundOnRefunded &&
+        error instanceof Error &&
+        error.message === 'Transaction has already been refunded'
+      ) {
+        this.logger.warn(
+          `Transaction ${transactionId} is already refunded in Braintree. Recording refund locally only.`,
+        );
+        return {
+          data: {
+            ...session,
+            refundedTotal: Number(formatToTwoDecimalString(previouslyRefunded + refundAmountRounded)),
+          },
+        };
+      }
+      const request = apiRequestKey ? ` (request ${apiRequestKey})` : '';
+      const operation = `refund Braintree transaction ${transactionId}${request}`;
+      if (MedusaError.isMedusaError(error)) {
+        if (!apiRequestKey) throw error;
+        throw new MedusaError(error.type, `Failed to ${operation}: ${error.message}`, error.code);
+      }
+      throw buildBraintreeError(error, operation, this.logger);
     }
   }
 
@@ -332,7 +337,15 @@ class BraintreeImport extends AbstractPaymentProvider<BraintreeOptions> {
       });
     }
 
-    const creditId = refundResponse.transaction?.id;
+    const credit = refundResponse.transaction;
+    if (
+      !credit?.id ||
+      credit.id === transaction.id ||
+      (credit.type && credit.type !== 'credit') ||
+      (credit.refundedTransactionId && credit.refundedTransactionId !== transaction.id)
+    ) {
+      throw new MedusaError(MedusaError.Types.UNEXPECTED_STATE, 'Braintree did not return a matching credit');
+    }
     // Older sessions kept only the latest credit in transaction. Preserve it before replacing it.
     const ids = new Set(session.braintreeRefundIds);
     const previous = session.transaction;
@@ -344,17 +357,15 @@ class BraintreeImport extends AbstractPaymentProvider<BraintreeOptions> {
     ) {
       ids.add(previous.id);
     }
-    if (creditId && creditId !== transaction.id) {
-      if (ids.has(creditId)) {
-        return { data: { ...session, braintreeRefundIds: [...ids] } };
-      }
-      ids.add(creditId);
+    if (ids.has(credit.id)) {
+      return { data: { ...session, braintreeRefundIds: [...ids] } };
     }
+    ids.add(credit.id);
     return {
       data: {
         ...session,
         braintreeRefundIds: [...ids],
-        transaction: refundResponse.transaction ?? transaction,
+        transaction: credit,
         refundedTotal: Number(formatToTwoDecimalString(previouslyRefunded + refundAmountRounded)),
       },
     };

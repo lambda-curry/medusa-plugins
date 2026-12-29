@@ -192,13 +192,41 @@ test('an older imported refund replay preserves distinct credits of the same amo
   expect(retry.data?.refundedTotal).toBe(6);
 });
 
-test('a request key conflict cannot trigger the imported already-refunded fallback', async () => {
+test.each([
+  'API request key already in use',
+  'Transaction cannot be refunded',
+  'Transaction has already been refunded',
+])('a keyed imported refund surfaces "%s" without creating a local credit', async (message) => {
   const { service, http } = arrange(BraintreeImportService, { allowRefundOnRefunded: true });
   http.get.mockResolvedValue({ transaction: settled });
-  http.post.mockRejectedValue(new Error('API request key already in use'));
-  await expect(service.refundPayment({ amount: 3, data: { transactionId: 'sale' }, context })).rejects.toThrow(
-    'API request key already in use',
-  );
+  http.post.mockRejectedValue(new Error(message));
+  await expect(service.refundPayment({ amount: 3, data: { transactionId: 'sale' }, context })).rejects.toMatchObject({
+    type: MedusaError.Types.INVALID_DATA,
+    message: `Failed to refund Braintree transaction sale (request refund-1): ${message}`,
+  });
+});
+
+test('an unsettled partial imported refund cannot be recorded locally when voids are disabled', async () => {
+  const { service, http } = arrange(BraintreeImportService, {
+    disableVoidTransactions: true,
+    allowRefundOnRefunded: true,
+  });
+  http.get.mockResolvedValue({ transaction: pending });
+  await expect(service.refundPayment({ amount: 3, data: { transactionId: 'sale' }, context })).rejects.toMatchObject({
+    type: MedusaError.Types.INVALID_DATA,
+    message: expect.stringContaining('cannot be refunded right now'),
+  });
+  expect(http.post).not.toHaveBeenCalled();
+  expect(http.put).not.toHaveBeenCalled();
+});
+
+test('a sale returned instead of an imported credit cannot confirm a refund', async () => {
+  const { service, http } = arrange(BraintreeImportService, { allowRefundOnRefunded: true });
+  http.get.mockResolvedValue({ transaction: settled });
+  http.post.mockResolvedValue({ transaction: settled });
+  await expect(service.refundPayment({ amount: 3, data: { transactionId: 'sale' }, context })).rejects.toMatchObject({
+    type: MedusaError.Types.UNEXPECTED_STATE,
+  });
 });
 
 test('keys an imported void and recovers the full sale without doubling the refunded total', async () => {

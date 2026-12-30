@@ -229,6 +229,41 @@ test('a sale returned instead of an imported credit cannot confirm a refund', as
   });
 });
 
+const alreadyRefunded = { attribute: 'base', code: '91512', message: 'Transaction has already been fully refunded.' };
+const excessiveAmount = { attribute: 'amount', code: '91517', message: 'Refund amount is too large.' };
+
+test('an opted-in unkeyed import recognizes the SDK validation result for a fully refunded sale', async () => {
+  const { service, http } = arrange(BraintreeImportService, { allowRefundOnRefunded: true });
+  http.get.mockResolvedValue({ transaction: settled });
+  http.post.mockResolvedValue({ apiErrorResponse: { errors: { transaction: { errors: [alreadyRefunded] } } } });
+
+  const result = await service.refundPayment({ amount: 7, data: { transactionId: 'sale', refundedTotal: 3 } });
+  expect(result.data?.refundedTotal).toBe(10);
+  expect(result.data?.braintreeRefundIds).toBeUndefined();
+  expect(http.post).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  { scenario: 'a keyed request', keyed: true, enabled: true, errors: [alreadyRefunded] },
+  { scenario: 'the default options', keyed: false, enabled: false, errors: [alreadyRefunded] },
+  { scenario: 'an unrelated validation error', keyed: false, enabled: true, errors: [excessiveAmount] },
+  { scenario: 'mixed failures', keyed: false, enabled: true, errors: [alreadyRefunded, excessiveAmount] },
+])('an imported refund rejects $scenario without local fallback', async ({ keyed, enabled, errors }) => {
+  const { service, http } = arrange(BraintreeImportService, { allowRefundOnRefunded: enabled });
+  http.get.mockResolvedValue({ transaction: settled });
+  http.post.mockResolvedValue({ apiErrorResponse: { errors: { transaction: { errors } } } });
+
+  const attempt = service.refundPayment({
+    amount: 3,
+    data: { transactionId: 'sale' },
+    context: keyed ? context : undefined,
+  });
+  await expect(attempt).rejects.toMatchObject({
+    type: MedusaError.Types.INVALID_DATA,
+    message: expect.stringContaining(errors[0].code),
+  });
+});
+
 test('keys an imported void and recovers the full sale without doubling the refunded total', async () => {
   const { service, http } = arrange(BraintreeImportService);
   http.get.mockResolvedValueOnce({ transaction: pending }).mockResolvedValue({ transaction: voided });

@@ -41,6 +41,9 @@ import { buildBraintreeError, isBraintreeFailureResponse, throwOnBraintreeFailur
 import type { BraintreeConstructorArgs } from './braintree-base';
 import { findSale, isRecoveredVoid, refundSale, requestKey, voidSale } from './transaction-requests';
 
+// Braintree.ValidationErrorCodes.Transaction.HasAlreadyBeenRefunded is missing from @types/braintree.
+const ALREADY_FULLY_REFUNDED = '91512';
+
 export interface BraintreeImportInitiatePaymentData {
   transactionId?: string;
   importedAsRefunded?: boolean;
@@ -247,24 +250,6 @@ class BraintreeImport extends AbstractPaymentProvider<BraintreeOptions> {
         apiRequestKey,
       );
     } catch (error) {
-      // Preserve the explicit legacy response for unkeyed imports only. A message
-      // cannot identify the credit for an idempotent refund.
-      if (
-        !apiRequestKey &&
-        this.options.allowRefundOnRefunded &&
-        error instanceof Error &&
-        error.message === 'Transaction has already been refunded'
-      ) {
-        this.logger.warn(
-          `Transaction ${transactionId} is already refunded in Braintree. Recording refund locally only.`,
-        );
-        return {
-          data: {
-            ...session,
-            refundedTotal: Number(formatToTwoDecimalString(previouslyRefunded + refundAmountRounded)),
-          },
-        };
-      }
       const request = apiRequestKey ? ` (request ${apiRequestKey})` : '';
       const operation = `refund Braintree transaction ${transactionId}${request}`;
       if (MedusaError.isMedusaError(error)) {
@@ -330,6 +315,27 @@ class BraintreeImport extends AbstractPaymentProvider<BraintreeOptions> {
       apiRequestKey,
     );
 
+    // Only a validation-only response can confirm an unkeyed historical import.
+    // A fully refunded sale cannot identify the credit for a particular request key.
+    if (
+      !apiRequestKey &&
+      this.options.allowRefundOnRefunded &&
+      !refundResponse.success &&
+      !refundResponse.transaction
+    ) {
+      const errors = refundResponse.errors?.deepErrors?.();
+      if (errors?.length === 1 && errors[0].code === ALREADY_FULLY_REFUNDED) {
+        this.logger.warn(
+          `Transaction ${transaction.id} is already refunded in Braintree. Recording refund locally only.`,
+        );
+        return {
+          data: {
+            ...session,
+            refundedTotal: Number(formatToTwoDecimalString(previouslyRefunded + refundAmountRounded)),
+          },
+        };
+      }
+    }
     if (isBraintreeFailureResponse(refundResponse)) {
       throwOnBraintreeFailure(refundResponse, 'refundPayment (refund)', this.logErrorDetail.bind(this), {
         transactionId: transaction.id,

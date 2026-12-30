@@ -14,6 +14,7 @@
 - Match settlement webhooks to payment sessions using either `medusaPaymentSessionId` or `medusa_payment_session_id`.
 - Forward Medusa idempotency keys on refunds and voids. Recognize a previously voided sale on a keyed full refund and avoid counting a replayed credit twice.
 - Require a matching credit or a full-amount void for keyed imported refunds. Surface gateway errors with the sale ID and request key, including conflicts and unsettled partial refunds.
+- Recognize Braintree validation code `91512` for unkeyed imports with `allowRefundOnRefunded` enabled. Reject mixed failures and plain exception messages.
 - Confirm cancellations against the original Braintree transaction ID and accept an already voided sale without another void.
 
 ## 0.2.6

@@ -54,6 +54,14 @@ TEST_FORCE_SETTLED=true|false
 - `BRAINTREE_LOGGING`: Optional. Set to `true` to enable plugin debug logging. Wire this to the provider `logging` option in `medusa-config.ts` (see below). Defaults to `false`.
 - `TEST_FORCE_SETTLED`: Optional. **Sandbox only.** Wire this to the provider `testForceSettled` option in `medusa-config.ts` (see below). Defaults to `false`. Do not enable in production.
 
+### Retrying refunds and cancellations
+
+Pass a stable `context.idempotency_key` for each refund or cancellation. Reuse it when retrying that operation after an interruption. Use a new key for a separate refund, even if the amount is identical. The provider forwards the key to Braintree as `apiRequestKey` on refund and void calls. Without a key the SDK receives the original positional arguments.
+
+For a keyed full refund, both providers recognize a matching sale that Braintree already shows as `voided`. A void reverses the entire sale and cannot confirm a partial refund. When Braintree returns the same credit ID again, the standard provider avoids duplicating the history entry and the imported provider avoids increasing the recorded total twice.
+
+The standard provider checks the original transaction ID and live `voided` status before completing `cancelPayment`. An already voided sale needs no further gateway write. Imported payment cancellations remain local.
+
 ### Testing refunds in sandbox
 
 In Braintree sandbox, transactions often remain in `authorized` or `submitted_for_settlement` status until they are settled. The provider routes refunds differently by status:
@@ -115,8 +123,8 @@ dependencies:[Modules.CACHE]
 - **enable3DSecure**: Enable 3D Secure authentication (`true` or `false`).
 - **savePaymentMethod**: Save payment methods for future use (default: `true`).
 - **autoCapture**: Automatically capture payments (default: `true`).
-- **allowRefundOnRefunded**: Allow refund attempts on already-refunded imported transactions (default: `false`).
-- **disableVoidTransactions**: When `true`, refunds never void; only `settled`/`settling` transactions may be refunded. Late requirement so future partial order refunds and order edits can be supported (void cancels the full authorization). Default: `false`. With this enabled, `authorized`/`submitted_for_settlement` refunds fail with `INVALID_DATA` (“cannot be refunded right now because it's in status …”); other non-refundable statuses fail with `NOT_FOUND` (“cannot be refunded because it's in status …”).
+- **allowRefundOnRefunded** defaults to `false`. For imports without a request key, it allows local recording when the only failure is Braintree [validation code `91512`](https://developer.paypal.com/braintree/docs/reference/general/validation-errors/all/php) for a fully refunded sale. Error text alone never confirms a refund. A previously voided sale still requires a matching full amount.
+- **disableVoidTransactions** defaults to `false`. Set it to `true` to reject partial refunds that would void the entire authorization. A full refund can still void an `authorized` or `submitted_for_settlement` sale.
 - **logging**: Enable verbose plugin debug logging (`true` or `false`, default: `false`). When `true`, the provider logs operation details (initiate, authorize, capture, refund, etc.) and expanded Braintree error context via Medusa's logger with a `[Braintree]` prefix. Set via `BRAINTREE_LOGGING=true` in `.env` or pass `logging: true` directly in provider options. Disable in production unless actively debugging.
 - **testForceSettled**: **Sandbox only.** When `true` **and** `environment` is `sandbox`, the refund flow settles the Braintree transaction via the sandbox testing API before attempting a refund. Use this to exercise the **refund** path (settled/settling) instead of the **void** path (authorized/submitted_for_settlement). Defaults to `false`. Ignored (with a warning) outside sandbox. Set via `TEST_FORCE_SETTLED=true` in `.env` wired to this option, or pass `testForceSettled: true` directly. Do not enable in production.
 
@@ -151,7 +159,7 @@ Earlier README examples used `logging: process.env.NODE_ENV !== 'production'` (a
 > **Note:**
 > - `autoCapture`: If set to `true`, payments are captured automatically after authorization.
 > - `savePaymentMethod`: If set to `true`, customer payment methods are saved for future use.
-> - `allowRefundOnRefunded`: If set to `true`, the imported payment provider will gracefully handle refund attempts on transactions that have already been refunded in Braintree. Instead of throwing an error, it will log a warning and record the refund locally only. This is useful when orders are imported and later refunded directly in Braintree.
+> - Imported refunds with an idempotency key require a matching credit or full void. Gateway errors include the sale ID and request key so the caller can reconcile before retrying. The explicit `importedAsRefunded` flag still supports importing historical refunds without making a gateway request.
 
 ### Upgrading to 0.2.5
 
@@ -181,7 +189,7 @@ For more information, see the [Braintree Webhooks documentation](https://develop
 
 ### Adding Custom Fields in the Braintree Dashboard
 
-To use custom fields, create them in your Braintree dashboard (API names must be lowercase). You will provide their values when calling `authorizePayment` via `context.custom_fields`.
+Create the custom fields you want to send in your Braintree dashboard. Use lowercase API names.
 
 1. **Navigate to:**  
    `Account Settings` → `Transactions` → `Custom Fields`
@@ -197,17 +205,13 @@ To use custom fields, create them in your Braintree dashboard (API names must be
 | Cart Id                   | `cart_id`                   | Cart Id             | Store and Pass back |
 | Customer Id               | `customer_id`               | Customer Id         | Store and Pass back |
 
-> Note
-> - Braintree only accepts values for custom fields that exist in your dashboard and match the field API names (lowercase).
-> - If you rely on webhooks that read `medusa_payment_session_id`, include that key in `context.custom_fields` when you call `authorizePayment`.
-### Passing Custom Fields to authorizePayment
+### Passing custom fields to `authorizePayment`
 
-Custom fields are forwarded to Braintree when the provider creates the transaction during `authorizePayment`. Provide them on the `context` as `custom_fields`.
+Pass a map of Braintree API names to string values in `context.customFields` or its alias `context.custom_fields`. If you pass both, the provider uses `customFields` and ignores `custom_fields`.
 
-Example:
+To match settlement webhooks to Medusa payments, set `medusa_payment_session_id` to the Medusa payment session ID and enable **Store and Pass back** for that field. The provider reads both `medusaPaymentSessionId` and `medusa_payment_session_id` from the transaction.
 
 ```ts
-// Example shape; Medusa calls the provider under the hood.
 await braintreeProvider.authorizePayment({
   data: {
     amount: 10, // standard currency units; converted to "10.00"
@@ -217,22 +221,15 @@ await braintreeProvider.authorizePayment({
   context: {
     idempotency_key: 'sess_123',
     customer: { id: 'cust_123', email: 'c@example.com' },
-    custom_fields: {
+    customFields: {
       medusa_payment_session_id: 'sess_123',
       cart_id: 'cart_123',
       customer_id: 'cust_123',
     },
-    // Optional: shipping_address, billing_address, totals, items
+    // Optional Braintree fields include shipping, billing, and lineItems.
   },
 });
 ```
-
-Requirements and tips:
-- Provide `custom_fields` as an object of `API name -> string value`.
-- Only fields that exist in Braintree will be accepted.
-- For webhook correlation, set `medusa_payment_session_id` to your Medusa payment session or idempotency key.
-
-Implementation detail: the provider passes `context.custom_fields` directly to Braintree’s `customFields` in the sale request (`plugins/braintree-payment/src/providers/payment-braintree/src/core/braintree-base.ts:402`).
 
 ## License
 

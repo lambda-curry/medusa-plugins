@@ -48,6 +48,7 @@ import Braintree from 'braintree';
 import { z } from 'zod';
 import { formatToTwoDecimalString, isFullSaleRefund } from '../../../../utils/format-amount';
 import type { BraintreeOptions, CustomFields } from '../types';
+import { findSale, isRecoveredVoid, refundSale, requestKey, voidSale } from './transaction-requests';
 
 /** Medusa DI container fields required by {@link BraintreeBase}. */
 export type BraintreeConstructorArgs = Record<string, unknown> & {
@@ -71,7 +72,14 @@ export type BraintreeTransactionContext = PaymentProviderContext &
     | 'taxAmount'
     | 'shippingTaxAmount'
     | 'discountAmount'
-  >;
+  > & {
+    /** Alias for customFields, which takes precedence when both are provided. */
+    custom_fields?: Braintree.TransactionRequest['customFields'];
+  };
+
+interface BraintreeAuthorizePaymentInput extends AuthorizePaymentInput {
+  context?: BraintreeTransactionContext;
+}
 
 /**
  * Shape stored on the Medusa payment session `data` for this provider.
@@ -96,6 +104,7 @@ export interface BraintreeInitiatePaymentData {
  * @param customerId - Medusa customer id
  */
 const buildTokenCacheKey = (customerId: string) => `braintree:clientToken:${customerId}`;
+const isNonEmptyToken = (token: unknown): token is string => typeof token === 'string' && token.trim().length > 0;
 const UNKNOWN_BRAINTREE_ERROR = 'Unknown error';
 
 /** Minimal shape of a Braintree validation error entry. */
@@ -354,7 +363,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
     if (!customerId) throw new MedusaError(MedusaError.Types.INVALID_ARGUMENT, 'Customer ID is required');
     const nowSeconds = Math.floor(Date.now() / 1000);
     const ttlSeconds = expiresOnEpochSeconds - nowSeconds - 1;
-    if (!customerId || !clientToken || ttlSeconds <= 0) return;
+    if (!isNonEmptyToken(clientToken) || ttlSeconds <= 0) return;
     await this.cache.set(buildTokenCacheKey(customerId), clientToken, ttlSeconds);
   }
 
@@ -364,8 +373,8 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
    * @returns Cached token or `null`
    */
   async getClientTokenFromCache(customerId: string): Promise<string | null> {
-    const token = (await this.cache.get(buildTokenCacheKey(customerId))) as string | null;
-    return token;
+    const token = await this.cache.get(buildTokenCacheKey(customerId));
+    return isNonEmptyToken(token) ? token : null;
   }
 
   /**
@@ -402,33 +411,44 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
     return !!this.options_.testForceSettled && this.options_.environment.toLowerCase() === 'sandbox';
   }
 
+  private async generateClientToken(): Promise<string | null> {
+    try {
+      const result = await this.gateway.clientToken.generate({});
+      if (!result?.success) {
+        this.logErrorDetail('clientToken.generate', new Error(getBraintreeErrorMessage(result ?? {})));
+        return null;
+      }
+
+      return isNonEmptyToken(result.clientToken) ? result.clientToken : null;
+    } catch (error) {
+      this.rethrowGatewayError(error, 'generate client token');
+    }
+  }
+
   /**
    * Returns a usable Braintree client token, preferring cache for known customers.
    * Guests always generate a fresh token. `accountHolder` is accepted for API symmetry
    * but is not used when generating the token today.
    * @param medusaCustomerId - Optional Medusa customer id for cache keying
    * @param accountHolder - Optional account holder (unused for token generation)
-   * @returns Client token string, or `null` only if generation returned none (unusual)
+   * @returns A usable token, or `null` if Braintree rejected the request or returned no token
+   * @throws {MedusaError} If the gateway request throws
    */
   async getValidClientToken(
     medusaCustomerId: string | undefined,
     accountHolder: PaymentAccountHolderDTO | undefined,
   ): Promise<string | null> {
-    if (!medusaCustomerId) {
-      const generatedToken = await this.gateway.clientToken.generate({});
-      return generatedToken.clientToken;
+    if (medusaCustomerId) {
+      const cachedToken = await this.getClientTokenFromCache(medusaCustomerId);
+      if (cachedToken) return cachedToken;
     }
 
-    const token = await this.getClientTokenFromCache(medusaCustomerId);
-
-    if (token) return token;
-
-    const generatedToken = await this.gateway.clientToken.generate({});
-
-    const defaultExpiryEpochSeconds = Math.floor(Date.now() / 1000) + 24 * 3600; // 24 hours default
-
-    await this.saveClientTokenToCache(generatedToken.clientToken, medusaCustomerId, defaultExpiryEpochSeconds);
-    return generatedToken.clientToken;
+    const token = await this.generateClientToken();
+    if (token && medusaCustomerId) {
+      const defaultExpiryEpochSeconds = Math.floor(Date.now() / 1000) + 24 * 3600;
+      await this.saveClientTokenToCache(token, medusaCustomerId, defaultExpiryEpochSeconds);
+    }
+    return token;
   }
 
   /**
@@ -613,7 +633,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
    * @param input - Session `data` including amount, nonce, optional transaction
    * @throws {MedusaError} `INVALID_ARGUMENT` without nonce; auth/gateway errors otherwise
    */
-  async authorizePayment(input: AuthorizePaymentInput): Promise<AuthorizePaymentOutput> {
+  async authorizePayment(input: BraintreeAuthorizePaymentInput): Promise<AuthorizePaymentOutput> {
     this.logDebug('authorizePayment', {
       amount: (input.data as { amount?: number })?.amount,
       currency_code: (input.data as { currency_code?: string })?.currency_code,
@@ -661,37 +681,36 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
   /**
    * Medusa cancel hook: voids the Braintree transaction when status allows
    * (authorized, submitted_for_settlement, or PayPal settling).
+   * Returns only after a live lookup confirms the requested sale is voided.
    * @param input - Payment `data` with transaction id
-   * @throws {MedusaError} `NOT_FOUND` when void fails or status is not voidable
    */
   async cancelPayment(input: CancelPaymentInput): Promise<CancelPaymentOutput> {
     const sessionData = await this.parsePaymentSessionData(input.data ?? {});
-    this.logDebug('cancelPayment', { transactionId: sessionData.transaction?.id });
-    const transaction = await this.retrieveTransaction(sessionData.transaction?.id as string);
-
-    if (!transaction) return {};
-
-    if (
-      transaction.status === 'authorized' ||
-      transaction.status === 'submitted_for_settlement' ||
-      (transaction.status === 'settling' && transaction.paymentInstrumentType === 'paypal_account')
-    ) {
-      const updatedTransaction = await this.gateway.transaction.void(transaction.id as string);
-
-      if (updatedTransaction) {
-        const updated = await this.retrieveTransaction(transaction.id);
-        return {
-          data: {
-            ...input.data,
-            transaction: updated,
-          },
-        };
-      }
-
-      throw new MedusaError(MedusaError.Types.NOT_FOUND, `No payments found for transaction ${transaction.id}`);
+    const transactionId = sessionData.transaction?.id;
+    if (typeof transactionId !== 'string' || !transactionId.trim()) {
+      throw new MedusaError(MedusaError.Types.INVALID_DATA, 'Cancellation requires a Braintree transaction id');
     }
 
-    throw new MedusaError(MedusaError.Types.NOT_FOUND, `Payment cannot be cancelled ${transaction.id}`);
+    this.logDebug('cancelPayment', { transactionId });
+    const transaction = await findSale(this.gateway.transaction, transactionId);
+    if (transaction.status === 'voided') {
+      return { data: { ...input.data, transaction } };
+    }
+
+    const settlingPayPal = transaction.status === 'settling' && transaction.paymentInstrumentType === 'paypal_account';
+    if (!isVoidableRefundStatus(transaction.status) && !settlingPayPal) {
+      throw new MedusaError(MedusaError.Types.NOT_FOUND, `Payment cannot be cancelled ${transactionId}`);
+    }
+
+    await voidSale(this.gateway.transaction, transactionId, requestKey(input.context));
+    const updated = await findSale(this.gateway.transaction, transactionId);
+    if (updated.status !== 'voided') {
+      throw new MedusaError(
+        MedusaError.Types.UNEXPECTED_STATE,
+        `Braintree cancellation is not confirmed for ${transactionId}`,
+      );
+    }
+    return { data: { ...input.data, transaction: updated } };
   }
 
   /**
@@ -716,18 +735,6 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
     nonce: string;
     context?: BraintreeTransactionContext;
   }): Promise<Braintree.TransactionRequest> {
-    const braintreeContext: Partial<Braintree.TransactionRequest> = {
-      shipping: context?.shipping,
-      billing: context?.billing,
-      customFields: context?.customFields,
-      orderId: context?.orderId,
-      lineItems: context?.lineItems,
-      shippingAmount: context?.shippingAmount,
-      taxAmount: context?.taxAmount,
-      shippingTaxAmount: context?.shippingTaxAmount,
-      discountAmount: context?.discountAmount,
-    };
-
     const transactionRequest: Braintree.TransactionRequest = {
       amount: amount.toString(),
       customerId: (accountHolder?.data?.id as string) ?? undefined,
@@ -742,8 +749,18 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
           : undefined,
       },
       paymentMethodNonce: nonce,
-      ...braintreeContext,
+      customFields: context?.customFields ?? context?.custom_fields,
+      orderId: context?.orderId,
+      shippingAmount: context?.shippingAmount,
+      taxAmount: context?.taxAmount,
+      shippingTaxAmount: context?.shippingTaxAmount,
+      discountAmount: context?.discountAmount,
     };
+
+    // Braintree validates nested keys before JSON serialization can omit undefined values.
+    if (context?.shipping) transactionRequest.shipping = context.shipping;
+    if (context?.billing) transactionRequest.billing = context.billing;
+    if (context?.lineItems) transactionRequest.lineItems = context.lineItems;
 
     return transactionRequest;
   }
@@ -828,7 +845,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
    * Medusa initiate hook: generates/caches a client token and stores session data.
    * Does not create a Braintree sale (sale happens in {@link authorizePayment}).
    * @param input - Amount, currency, context (`idempotency_key` = payment session id)
-   * @throws {MedusaError} `INVALID_ARGUMENT` for bad session id or failed token generation
+   * @throws {MedusaError} `INVALID_ARGUMENT` for a bad session id or missing token, or a wrapped gateway error
    */
   async initiatePayment(input: InitiatePaymentInput): Promise<InitiatePaymentOutput> {
     this.logDebug('initiatePayment', {
@@ -976,9 +993,9 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
    * @returns Created Braintree transaction
    * @throws {MedusaError} Propagated from sale / sync / {@link rethrowGatewayError}
    */
-  private async createTransaction(input: AuthorizePaymentInput): Promise<Transaction> {
+  private async createTransaction(input: BraintreeAuthorizePaymentInput): Promise<Transaction> {
     const sessionData = await this.parsePaymentSessionData(input.data ?? {});
-    const context = input.context as BraintreeTransactionContext | undefined;
+    const { context } = input;
     const request = await this.getTransactionCreateRequestBody({
       amount: formatToTwoDecimalString(Number(sessionData.amount)),
       nonce: validateString(sessionData.payment_method_nonce, 'Payment method nonce'),
@@ -1135,7 +1152,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
   }
 
   /**
-   * Builds refund output `data`, appending one entry to `braintreeRefunds` history.
+   * Builds refund output `data` with one history entry per gateway result.
    * Reads prior history from `braintreeRefunds` (preferred) or leftover `braintreeRefund`.
    * Writes only `braintreeRefunds` so the two keys cannot drift.
    * Session `data.transaction` stays the original sale so later partial refunds
@@ -1150,6 +1167,12 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
     entry: BraintreeRefundHistoryEntry,
   ): RefundPaymentOutput {
     const prior = this.readRefundHistory(input.data);
+    const resultId = entry.transaction.id;
+    const recorded =
+      requestKey(input.context) &&
+      resultId &&
+      (entry.type === 'voided' || resultId !== transaction.id) &&
+      prior.some((item) => item?.type === entry.type && item.transaction?.id === resultId);
     const data = { ...(input.data ?? {}) };
     delete data.braintreeRefund;
 
@@ -1157,7 +1180,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
       data: {
         ...data,
         transaction,
-        braintreeRefunds: [...prior, entry],
+        braintreeRefunds: recorded ? prior : [...prior, entry],
       },
     };
   }
@@ -1188,7 +1211,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
     }
 
     return {
-      transaction: await this.retrieveTransaction(transactionId),
+      transaction: await findSale(this.gateway.transaction, transactionId),
       refundAmount,
     };
   }
@@ -1207,7 +1230,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
     }
 
     await this.gateway.testing.settle(transaction.id);
-    return this.retrieveTransaction(transaction.id);
+    return findSale(this.gateway.transaction, transaction.id);
   }
 
   /**
@@ -1248,14 +1271,19 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
    * the gateway record (credit `r1` or voided sale) for `braintreeRefunds[]` only.
    * @param action - Void or refund with target transaction
    * @param refundAmount - Amount used for refund calls (ignored for void)
+   * @param apiRequestKey - Optional Medusa idempotency key for this refund
    * @throws {MedusaError} Via {@link requireGatewayTransaction} / {@link rethrowGatewayError}
    */
-  private async executeRefundAction(action: RefundAction, refundAmount: number): Promise<Transaction> {
+  private async executeRefundAction(
+    action: RefundAction,
+    refundAmount: number,
+    apiRequestKey?: string,
+  ): Promise<Transaction> {
     const { transaction, kind } = action;
 
     try {
       if (kind === 'voided') {
-        const response = await this.gateway.transaction.void(transaction.id);
+        const response = await voidSale(this.gateway.transaction, transaction.id, apiRequestKey);
         this.logDebug('refundPayment void response', { response });
         return await this.requireGatewayTransaction(
           response,
@@ -1270,7 +1298,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
         `Refunding transaction: ${transaction.id} with amount: ${refundAmountDecimal} (created from ${refundAmount})`,
       );
 
-      const response = await this.gateway.transaction.refund(transaction.id, refundAmountDecimal);
+      const response = await refundSale(this.gateway.transaction, transaction.id, refundAmountDecimal, apiRequestKey);
       this.logDebug('refundPayment refund response', { response });
       return await this.requireGatewayTransaction(
         response,
@@ -1294,8 +1322,13 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
    */
   async refundPayment(input: RefundPaymentInput): Promise<RefundPaymentOutput> {
     const { transaction, refundAmount } = await this.loadRefundContext(input);
+    const apiRequestKey = requestKey(input.context);
+    if (apiRequestKey && isRecoveredVoid(transaction, refundAmount)) {
+      return this.buildRefundPaymentOutput(input, transaction, { type: 'voided', transaction });
+    }
+
     const action = await this.resolveRefundAction(transaction, refundAmount);
-    const resultTransaction = await this.executeRefundAction(action, refundAmount);
+    const resultTransaction = await this.executeRefundAction(action, refundAmount, apiRequestKey);
 
     return this.buildRefundPaymentOutput(input, action.transaction, {
       type: action.kind,
@@ -1504,7 +1537,7 @@ class BraintreeBase extends AbstractPaymentProvider<BraintreeOptions> {
 
     const paymentData = await this.gateway.transaction.find(notification.transaction.id);
     const customFields = (paymentData.customFields ?? {}) as CustomFields;
-    const sessionId = customFields.medusa_payment_session_id ?? '';
+    const sessionId = customFields.medusaPaymentSessionId ?? customFields.medusa_payment_session_id ?? '';
 
     return {
       action,

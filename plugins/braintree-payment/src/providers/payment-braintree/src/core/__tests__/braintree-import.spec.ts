@@ -140,45 +140,15 @@ describe('BraintreeImportService', () => {
     expect((res.data as any).refundedTotal).toBe(4.0);
   });
 
-  it('gracefully handles already-refunded transactions when allowRefundOnRefunded is enabled', async () => {
-    const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() } as any;
-    const cache = { get: jest.fn(), set: jest.fn() } as any;
-
-    const container: BraintreeConstructorArgs = { logger, cache };
-
-    const options = {
-      environment: 'sandbox' as const,
-      merchantId: 'merchant',
-      publicKey: 'public',
-      privateKey: 'private',
-      enable3DSecure: false,
-      savePaymentMethod: false,
-      webhookSecret: 'whsec',
-      autoCapture: true,
-      allowRefundOnRefunded: true, // Enable graceful handling
-    } as any;
-
-    const service = new BraintreeImportService(container, options);
-
-    const gateway = {
-      transaction: {
-        find: jest.fn(),
-        void: jest.fn(),
-        refund: jest.fn(),
-      },
-    } as any;
-
-    (service as any).gateway = gateway;
-
-    const session = { transactionId: 't4', importedAsRefunded: false, refundedTotal: 0, status: 'captured' } as any;
+  it('does not treat an exception message as a confirmed refund on an unkeyed import', async () => {
+    const { service, gateway, logger } = buildService({ allowRefundOnRefunded: true });
     gateway.transaction.find.mockResolvedValueOnce({ id: 't4', status: 'settled' });
     gateway.transaction.refund.mockRejectedValueOnce(new Error('Transaction has already been refunded'));
 
-    const res = await service.refundPayment({ amount: 10, data: session } as any);
-
-    // Should not throw error, but log warning and update locally
-    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('already refunded in Braintree'));
-    expect((res.data as any).refundedTotal).toBe(10);
+    await expect(service.refundPayment({ amount: 10, data: { transactionId: 't4' } })).rejects.toMatchObject({
+      type: MedusaError.Types.INVALID_DATA,
+    });
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 
   it('throws error on non-refund-related errors even with allowRefundOnRefunded enabled', async () => {
